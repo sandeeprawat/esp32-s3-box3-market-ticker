@@ -18,4 +18,5 @@ typedef struct {
 
 extern voice_io_t voice_io;
 void voice_link_status(const char *text);
+void voice_signin_code(const char *code, int64_t expires);
 void voice_relay(void *unused);

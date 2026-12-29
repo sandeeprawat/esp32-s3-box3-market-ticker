@@ -10,7 +10,7 @@ dependencies:
       require: public
       version: ^0.1.4
     source:
-      registry_url: https://components.espressif.com
+      registry_url: https://components.espressif.com/
       type: service
     version: 1.0.0~1
   espressif/button:
@@ -344,10 +344,11 @@ dependencies:
       type: service
     version: 9.6.1
 direct_dependencies:
+- espressif/aht30
 - espressif/esp-box-3
 - espressif/esp-sr
 - espressif/esp_websocket_client
 - lvgl/lvgl
-manifest_hash: 053a7cdc0c38eb64bed753d779b26f64493f37e0b1abe88a8caf24d81841dabf
+manifest_hash: 63517383e13c09727811048ebe3e03577de3af52e7a7a810cee59f74584b61b6
 target: esp32s3
 version: 2.0.0

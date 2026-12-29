@@ -1,12 +1,14 @@
 #include "voice.h"
 #ifdef CONFIG_VOICE_ENABLED
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "internal.h"
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_websocket_client.h"
 #include "freertos/task.h"
@@ -21,6 +23,9 @@ static esp_websocket_client_handle_t socket_handle;
 static atomic_bool online, configured, disconnected, forbidden, mute_reply;
 static int64_t last_activity;
 static char auth_header[3072];
+// The HTTP upgrade also needs room for the request line, host and WebSocket headers.
+_Static_assert(CONFIG_WS_BUFFER_SIZE >= sizeof(auth_header) + 512,
+               "Set CONFIG_WS_BUFFER_SIZE=4096 in sdkconfig for Google voice sign-in");
 static int64_t renew_at;
 
 static const char *field(cJSON *object, const char *name)
@@ -118,14 +123,14 @@ static bool authorize(void)
     const char *device = field(reply, "deviceCode");
     const char *pin = field(reply, "userCode");
     bool ok = false;
-    if (code == 200 && device && pin) {
-        char banner[96];
-        snprintf(banner, sizeof(banner), "google.com/device: %.32s", pin);
-        voice_link_status(banner);
+    if (code == 200 && device && *device && pin && *pin && strlen(pin) < VOICE_CODE_SIZE) {
         int delay = number(reply, "interval", 5);
         int64_t until = esp_timer_get_time() + SECOND * number(reply, "expiresIn", 900);
+        voice_signin_code(pin, until);
+        ESP_LOGI("voice", "Google device sign-in pending");
         while (esp_timer_get_time() < until && delay <= 90) {
             vTaskDelay(pdMS_TO_TICKS(delay * 1000));
+            if (esp_timer_get_time() >= until) break;
             cJSON *result;
             code = request("token", "deviceCode", device, &result);
             if (code == 200) ok = accept_credentials(result);
@@ -133,6 +138,7 @@ static bool authorize(void)
             cJSON_Delete(result);
             if (code && code != 202) break;
         }
+        voice_link_status(ok ? "Voice connecting..." : "Sign-in retrying...");
     }
     cJSON_Delete(reply);
     return ok;
@@ -269,7 +275,13 @@ void voice_relay(void *unused)
     outbound = heap_caps_malloc(6144, MALLOC_CAP_SPIRAM);
     http_body = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
     if (!inbound || !decoded || !outbound || !http_body) {
-        voice_link_status("Voice memory error");
+        voice_link_status("Voice: relay buffers unavailable");
+        ESP_LOGE("voice", "Relay allocation failed, largest PSRAM block: %u",
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        free(inbound);
+        free(decoded);
+        free(outbound);
+        free(http_body);
         vTaskDelete(NULL);
         return;
     }
@@ -325,6 +337,7 @@ void voice_relay(void *unused)
         if (!announced) {
             retry = 1;
             announced = true;
+            ESP_LOGI("voice", "Realtime session ready");
             voice_link_status("Hi ESP / hold BOOT");
         }
         if (!voice_io.active) continue;

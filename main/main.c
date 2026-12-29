@@ -369,12 +369,70 @@ static void select_widget(lv_event_t *event)
 }
 
 #ifdef CONFIG_VOICE_ENABLED
+static lv_obj_t *signin;
+static bool signin_minimized;
+
+static void toggle_signin(lv_event_t *event)
+{
+    signin_minimized = lv_event_get_target(event) == signin;
+    if (signin) lv_obj_set_hidden(signin, signin_minimized);
+}
+
+static void show_signin(lv_obj_t *screen, const char *code)
+{
+    // Encode only the public verification page, never the relay's device code.
+    static const char url[] = "https://www.google.com/device";
+    signin = lv_obj_create(screen);
+    lv_obj_remove_style_all(signin);
+    lv_obj_set_size(signin, 320, 240);
+    lv_obj_set_style_bg_opa(signin, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(signin, lv_color_white(), 0);
+    lv_obj_set_style_text_color(signin, lv_color_black(), 0);
+    lv_obj_set_scrollable(signin, false);
+    lv_obj_add_event_cb(signin, toggle_signin, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *title = lv_label_create(signin);
+    lv_label_set_text(title, "Sign in to Voice AI");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 10);
+    lv_obj_t *qr = lv_qrcode_create(signin);
+    lv_qrcode_set_size(qr, 125);
+    lv_obj_set_clickable(qr, false);
+    lv_obj_align(qr, LV_ALIGN_LEFT_MID, 20, 0);
+    bool rendered = lv_qrcode_update(qr, url, sizeof(url) - 1) == LV_RESULT_OK;
+    lv_obj_set_hidden(qr, !rendered);
+
+    lv_obj_t *help = lv_label_create(signin);
+    lv_label_set_text(help, rendered ? "Scan or open\ngoogle.com/device\nthen enter:" :
+                                       "Open\ngoogle.com/device\nthen enter:");
+    lv_obj_set_style_text_align(help, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(help, LV_ALIGN_CENTER, rendered ? 79 : 0, -27);
+    lv_obj_t *pin = lv_label_create(signin);
+    lv_obj_set_width(pin, 148);
+    lv_obj_set_style_text_align(pin, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(pin, &lv_font_montserrat_20, 0);
+    lv_label_set_text(pin, code);
+    lv_obj_align(pin, LV_ALIGN_CENTER, rendered ? 79 : 0, 32);
+    lv_obj_t *hint = lv_label_create(signin);
+    lv_label_set_text(hint, "Tap to return to widgets");
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -12);
+    lv_obj_set_hidden(signin, signin_minimized);
+}
+
 static void refresh_voice(lv_timer_t *timer)
 {
+    static char last_code[VOICE_CODE_SIZE];
     lv_obj_t *label = lv_timer_get_user_data(timer);
-    char status[96];
-    voice_status(status, sizeof(status));
-    if (*status && strcmp(status, lv_label_get_text(label))) lv_label_set_text(label, status);
+    voice_status_t status;
+    voice_status(&status);
+    if (status.text[0] && strcmp(status.text, lv_label_get_text(label)))
+        lv_label_set_text(label, status.text);
+    if (!strcmp(last_code, status.user_code)) return;
+    if (signin) lv_obj_delete(signin);
+    signin = NULL;
+    strlcpy(last_code, status.user_code, sizeof(last_code));
+    lv_obj_set_clickable(label, last_code[0] != 0);
+    if (last_code[0]) show_signin(lv_obj_get_parent(label), last_code);
 }
 #endif
 
@@ -407,6 +465,8 @@ static void show_widgets(void)
     lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 194);
 #ifdef CONFIG_VOICE_ENABLED
     lv_label_set_text(status, "Voice: waiting for network");
+    lv_obj_set_ext_click_area(status, 3);
+    lv_obj_add_event_cb(status, toggle_signin, LV_EVENT_CLICKED, NULL);
     lv_timer_create(refresh_voice, 150, status);
 #else
     lv_label_set_text(status, "Tap a widget below");
@@ -421,6 +481,11 @@ static void show_widgets(void)
     lv_obj_add_flag(setup, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(setup, reset_wifi, LV_EVENT_LONG_PRESSED, NULL);
     bsp_display_unlock();
+}
+
+bool widget_has_ip(void)
+{
+    return network && (xEventGroupGetBits(network) & NETWORK_READY);
 }
 
 bool widget_online(void)
@@ -478,7 +543,13 @@ void app_main(void)
     snprintf(setup_code, sizeof(setup_code), "%08lx%08lx",
              (unsigned long)secret[0], (unsigned long)secret[1]);
 
-    if (bsp_display_start() == NULL) return;
+    // A 100-row DMA buffer consumes 64 KB of internal RAM needed by network tasks.
+    const bsp_display_cfg_t display = {
+        .lvgl_port_cfg = ESP_LVGL_PORT_INIT_CONFIG(),
+        .buffer_size = BSP_LCD_H_RES * 20,
+        .flags.buff_dma = true,
+    };
+    if (bsp_display_start_with_config(&display) == NULL) return;
     bsp_display_backlight_on();
 
     esp_err_t nvs = nvs_flash_init();

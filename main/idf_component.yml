@@ -1,5 +1,6 @@
 dependencies:
   espressif/esp-box-3: "3.2.1"
+  espressif/aht30: "^1.0.0"
   espressif/esp-sr: "^2.2"
   espressif/esp_websocket_client: "^1.4"
   lvgl/lvgl: ">=9.3,<10"
