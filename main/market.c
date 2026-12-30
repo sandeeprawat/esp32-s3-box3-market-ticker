@@ -8,11 +8,6 @@
 
 #include "cJSON.h"
 
-const market_t markets[2] = {
-    {"^NDX", "%5ENDX", "EST5EDT,M3.2.0,M11.1.0", 9 * 60 + 30, 16 * 60},
-    {"^NSEI", "%5ENSEI", "IST-5:30", 9 * 60 + 15, 15 * 60 + 30},
-};
-
 bool parse_market(const market_t *market, const char *body, series_t *out)
 {
     cJSON *root = cJSON_ParseWithOpts(body, NULL, true);
@@ -63,13 +58,14 @@ bool parse_market(const market_t *market, const char *body, series_t *out)
         }
         previous = epoch;
         day_last = value;
-        int slot = (minute - market->open_minute) / 5;
+        int slot = (minute - market->open_minute) / market->interval_minutes;
         if (out->count >= MAX_POINTS || slot >= MAX_POINTS) continue;
         last = local;
         out->slots[out->count] = slot;
         out->points[out->count++] = value;
     }
-    out->total_slots = (market->close_minute - market->open_minute) / 5 + 1;
+    out->total_slots = (market->close_minute - market->open_minute) / market->interval_minutes + 1;
+    if (out->total_slots > MAX_POINTS) out->total_slots = MAX_POINTS;
 
     if (out->count) {
         const cJSON *official = cJSON_GetObjectItemCaseSensitive(meta, "previousClose");

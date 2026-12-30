@@ -1,0 +1,33 @@
+menu "Voice assistant"
+
+    config VOICE_RELAY_URL
+        string "Relay URL"
+        default "https://voiceai-relay.REGION.azurecontainerapps.io"
+        help
+            The https URL of the Voice AI relay.
+            The relay must have Google sign-in enabled. Leave the placeholder to turn voice off.
+
+    config VOICE_VOICE
+        string "Voice"
+        default "marin"
+        help
+            One of marin, cedar, alloy, ash, ballad, coral, echo, sage, shimmer, verse.
+
+    config VOICE_IDLE_MINUTES
+        int "Keep the connection open for this many minutes after use (0 = always)"
+        default 10
+        help
+            An open connection makes the next answer start sooner. Closing it when idle lets the relay
+            scale to zero. Speech recorded while reconnecting is buffered and sent, so nothing is lost.
+
+    config VOICE_VOLUME
+        int "Speaker volume (0-100)"
+        default 75
+        range 0 100
+
+    config VOICE_MIC_GAIN
+        int "Microphone gain (dB)"
+        default 30
+        range 0 42
+
+endmenu

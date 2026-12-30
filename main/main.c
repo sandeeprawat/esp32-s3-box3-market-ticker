@@ -1,231 +1,36 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #include "bootloader_random.h"
 #include "bsp/esp-bsp.h"
-#include "esp_crt_bundle.h"
 #include "esp_event.h"
-#include "esp_http_client.h"
-#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "esp_random.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
 #include "lvgl.h"
-#include "market.h"
 #include "nvs_flash.h"
 #include "protocomm_ble.h"
 #include "protocomm_security.h"
+#include "ui.h"
+#include "voice.h"
+#include "widget.h"
 #include "wifi_provisioning/manager.h"
 #include "wifi_provisioning/scheme_ble.h"
 
-#define MAX_RESPONSE (96 * 1024)
 #define NETWORK_READY BIT0
 #define PROVISIONING BIT1
 
-typedef struct {
-    lv_obj_t *panel;
-    lv_obj_t *price;
-    lv_obj_t *change;
-    lv_obj_t *caption;
-    lv_obj_t *chart;
-    lv_chart_series_t *series;
-    bool has_data;
-} market_panel_t;
-
-typedef struct {
-    char *body;
-    size_t length;
-    bool overflow;
-} response_t;
-
 static EventGroupHandle_t network;
-static market_panel_t panels[2];
 static char setup_code[17];
-
-#define COLOR_UP 0x2ED47A
-#define COLOR_DOWN 0xFF5C5C
-#define COLOR_FLAT 0xBCCDE8
-
-static void format_price(int32_t cents, char *out, size_t size)
-{
-    bool negative = cents < 0;
-    uint32_t value = negative ? -(int64_t)cents : cents;
-    char digits[16];
-    snprintf(digits, sizeof(digits), "%lu", (unsigned long)(value / 100));
-    char grouped[24];
-    size_t len = strlen(digits);
-    size_t pos = 0;
-    for (size_t i = 0; i < len; ++i) {
-        if (i && (len - i) % 3 == 0) grouped[pos++] = ',';
-        grouped[pos++] = digits[i];
-    }
-    grouped[pos] = '\0';
-    snprintf(out, size, "%s%s.%02lu", negative ? "-" : "", grouped, (unsigned long)(value % 100));
-}
-
-static market_panel_t create_panel(lv_obj_t *parent, int y, const char *name)
-{
-    lv_obj_t *panel = lv_obj_create(parent);
-    lv_obj_set_pos(panel, 6, y);
-    lv_obj_set_size(panel, 308, 110);
-    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_bg_color(panel, lv_color_hex(0x162137), 0);
-    lv_obj_set_style_border_side(panel, LV_BORDER_SIDE_LEFT, 0);
-    lv_obj_set_style_border_width(panel, 4, 0);
-    lv_obj_set_style_border_color(panel, lv_color_hex(COLOR_FLAT), 0);
-    lv_obj_set_style_pad_all(panel, 0, 0);
-    lv_obj_set_style_radius(panel, 8, 0);
-    lv_obj_set_style_text_color(panel, lv_color_hex(0xF5F7FF), 0);
-
-    market_panel_t out = {.panel = panel};
-    lv_obj_t *title = lv_label_create(panel);
-    lv_label_set_text(title, name);
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
-    lv_obj_set_pos(title, 10, 8);
-
-    out.price = lv_label_create(panel);
-    lv_label_set_text(out.price, "--");
-    lv_obj_set_style_text_font(out.price, &lv_font_montserrat_28, 0);
-    lv_obj_align(out.price, LV_ALIGN_TOP_RIGHT, -10, 3);
-
-    out.change = lv_label_create(panel);
-    lv_label_set_text(out.change, "");
-    lv_obj_set_style_text_color(out.change, lv_color_hex(COLOR_FLAT), 0);
-    lv_obj_align(out.change, LV_ALIGN_TOP_RIGHT, -10, 35);
-
-    out.caption = lv_label_create(panel);
-    lv_label_set_text(out.caption, "Waiting for Wi-Fi");
-    lv_obj_set_style_text_font(out.caption, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_color(out.caption, lv_color_hex(0xBCCDE8), 0);
-    lv_obj_set_width(out.caption, 290);
-    lv_label_set_long_mode(out.caption, LV_LABEL_LONG_DOT);
-    lv_obj_set_pos(out.caption, 10, 54);
-
-    out.chart = lv_chart_create(panel);
-    lv_obj_set_pos(out.chart, 10, 72);
-    lv_obj_set_size(out.chart, 290, 32);
-    lv_obj_set_style_bg_color(out.chart, lv_color_hex(0x101727), 0);
-    lv_obj_set_style_border_width(out.chart, 0, 0);
-    lv_obj_set_style_pad_all(out.chart, 2, 0);
-    lv_obj_set_style_size(out.chart, 0, 0, LV_PART_INDICATOR);
-    lv_obj_set_style_line_width(out.chart, 2, LV_PART_ITEMS);
-    lv_obj_set_style_line_color(out.chart, lv_color_hex(0x293853), LV_PART_MAIN);
-    lv_chart_set_div_line_count(out.chart, 2, 0);
-    out.series = lv_chart_add_series(out.chart, lv_color_hex(COLOR_FLAT), LV_CHART_AXIS_PRIMARY_Y);
-    return out;
-}
-
-static void update_panel(market_panel_t *panel, const series_t *series)
-{
-    int32_t lo = INT32_MAX;
-    int32_t hi = INT32_MIN;
-    for (size_t i = 0; i < series->count; ++i) {
-        int32_t value = series->points[i];
-        if (value < lo) lo = value;
-        if (value > hi) hi = value;
-    }
-    int32_t last = series->points[series->count - 1];
-    int32_t base = series->has_prev ? series->prev_close : series->points[0];
-    int32_t delta = last - base;
-    uint32_t color = delta > 0 ? COLOR_UP : delta < 0 ? COLOR_DOWN : COLOR_FLAT;
-
-    char text[96];
-    format_price(last, text, sizeof(text));
-    lv_label_set_text(panel->price, text);
-    lv_obj_set_style_text_color(panel->price, lv_color_hex(color), 0);
-
-    char amount[24];
-    format_price(delta < 0 ? -delta : delta, amount, sizeof(amount));
-    double percent = base ? delta * 100.0 / base : 0;
-    snprintf(text, sizeof(text), "%s %s%s (%+.2f%%)",
-             delta > 0 ? LV_SYMBOL_UP : delta < 0 ? LV_SYMBOL_DOWN : LV_SYMBOL_MINUS,
-             delta < 0 ? "-" : "+", amount, percent);
-    lv_label_set_text(panel->change, text);
-    lv_obj_set_style_text_color(panel->change, lv_color_hex(color), 0);
-    lv_obj_set_style_border_color(panel->panel, lv_color_hex(color), 0);
-
-    snprintf(text, sizeof(text), "%s  %s  %s", series->open_now ? "LIVE (delayed)" : "CLOSED",
-             series->date, series->window);
-    lv_label_set_text(panel->caption, text);
-
-    lv_chart_set_series_color(panel->chart, panel->series, lv_color_hex(color));
-    int32_t padding = (hi - lo) / 10 + 1;
-    size_t total = series->total_slots < 2 ? 2 : series->total_slots;
-    lv_chart_set_point_count(panel->chart, total);
-    lv_chart_set_range(panel->chart, LV_CHART_AXIS_PRIMARY_Y, lo - padding, hi + padding);
-    lv_chart_set_all_value(panel->chart, panel->series, LV_CHART_POINT_NONE);
-    size_t next = 0;
-    for (size_t i = 0; i < series->count; ++i) {
-        size_t slot = series->slots[i];
-        if (slot >= total) break;
-        // Carry the last value across missing bars so the line stays continuous.
-        for (; i && next < slot; ++next) {
-            lv_chart_set_value_by_id(panel->chart, panel->series, next, series->points[i - 1]);
-        }
-        lv_chart_set_value_by_id(panel->chart, panel->series, slot, series->points[i]);
-        next = slot + 1;
-    }
-    lv_chart_refresh(panel->chart);
-    panel->has_data = true;
-}
-
-static esp_err_t http_event(esp_http_client_event_t *event)
-{
-    if (event->event_id == HTTP_EVENT_ON_DATA) {
-        response_t *out = event->user_data;
-        if ((size_t)event->data_len >= MAX_RESPONSE - out->length) {
-            out->overflow = true;
-            return ESP_FAIL;
-        }
-        memcpy(out->body + out->length, event->data, event->data_len);
-        out->length += event->data_len;
-        out->body[out->length] = '\0';
-    }
-    return ESP_OK;
-}
-
-static bool fetch_market(const market_t *market, series_t *series)
-{
-    response_t response = {.body = heap_caps_malloc(MAX_RESPONSE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)};
-    if (!response.body) return false;
-    response.body[0] = '\0';
-    char url[160];
-    snprintf(url, sizeof(url), "https://query1.finance.yahoo.com/v8/finance/chart/%s"
-             "?interval=5m&range=5d&includePrePost=false", market->encoded_symbol);
-    esp_http_client_config_t config = {
-        .url = url,
-        .event_handler = http_event,
-        .user_data = &response,
-        .timeout_ms = 15000,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .user_agent = "Box3MarketDemo/1.0",
-        .disable_auto_redirect = true,
-    };
-    esp_http_client_handle_t client = esp_http_client_init(&config);
-    bool ok = false;
-    if (client) {
-        esp_err_t result = esp_http_client_perform(client);
-        int status = esp_http_client_get_status_code(client);
-        esp_http_client_cleanup(client);
-        ok = result == ESP_OK && status == 200 && !response.overflow &&
-             parse_market(market, response.body, series);
-        if (!ok) {
-            ESP_LOGW("market", "%s unavailable (%s, HTTP %d)", market->symbol,
-                     esp_err_to_name(result), status);
-        }
-    }
-    free(response.body);
-    return ok;
-}
 
 static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
@@ -259,10 +64,11 @@ static bool has_pairing_state(void)
     return paired == 1;
 }
 
-static void reset_wifi(lv_event_t *event)
+/* Holding the status bar for 3 seconds forgets the Wi-Fi pairing and restarts into setup. */
+static void reset_wifi(void)
 {
     if (save_pairing_state(0) == ESP_OK) esp_restart();
-    lv_label_set_text(lv_event_get_target(event), "Could not reset Wi-Fi");
+    ui_set_status("Could not reset Wi-Fi");
 }
 
 static void provisioning_event(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -335,53 +141,29 @@ static lv_obj_t *show_pairing_screen(const char *service_name)
     return screen;
 }
 
-static void show_charts(void)
-{
-    bsp_display_lock(0);
-    lv_obj_t *screen = lv_screen_active();
-    lv_obj_set_style_bg_color(screen, lv_color_hex(0x0B101D), 0);
-    lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
-    panels[0] = create_panel(screen, 2, "NASDAQ-100");
-    panels[1] = create_panel(screen, 114, "NIFTY 50");
-    lv_obj_t *setup = lv_label_create(screen);
-    lv_label_set_text(setup, "Hold here to change Wi-Fi");
-    lv_obj_set_style_text_font(setup, &lv_font_montserrat_12, 0);
-    lv_obj_set_style_text_color(setup, lv_color_hex(0x6F7F9C), 0);
-    lv_obj_set_style_pad_hor(setup, 12, 0);
-    lv_obj_set_style_pad_ver(setup, 1, 0);
-    lv_obj_align(setup, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_obj_add_flag(setup, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(setup, reset_wifi, LV_EVENT_LONG_PRESSED, NULL);
-    bsp_display_unlock();
-}
-
-static void market_task(void *arg)
+/* Refreshes each widget when it is due. */
+static void data_task(void *arg)
 {
     bool clock_started = false;
     bool clock_valid = false;
     for (;;) {
         bool online = (xEventGroupWaitBits(network, NETWORK_READY, pdFALSE, pdTRUE,
-                                          pdMS_TO_TICKS(7000)) & NETWORK_READY) != 0;
-        if (online && !clock_started) {
-            clock_started = esp_netif_sntp_start() == ESP_OK;
-        }
+                                          pdMS_TO_TICKS(5000)) & NETWORK_READY) != 0;
+        if (online && !clock_started) clock_started = esp_netif_sntp_start() == ESP_OK;
         if (online && clock_started && !clock_valid) {
             clock_valid = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(7000)) == ESP_OK;
         }
-        for (int i = 0; i < 2; ++i) {
-            series_t series;
-            bool ok = online && clock_valid && fetch_market(&markets[i], &series);
-            bsp_display_lock(0);
-            if (ok) {
-                update_panel(&panels[i], &series);
-            } else {
-                lv_label_set_text(panels[i].caption, panels[i].has_data ? "Stale - update unavailable"
-                    : !online ? "Waiting for Wi-Fi" : !clock_valid ? "Waiting for network time" : "Market data unavailable");
-            }
-            bsp_display_unlock();
+        bool ready = online && clock_valid;
+        const char *reason = !online ? "Waiting for Wi-Fi" : "Waiting for network time";
+        int64_t now = esp_timer_get_time();
+        for (int i = 0; i < widget_count; ++i) {
+            widget_t *widget = &widgets[i];
+            if (ready && now < widget->next_refresh_us) continue;
+            widget->type->refresh(widget, ready, reason);
+            if (ready) widget->next_refresh_us = esp_timer_get_time() + widget->refresh_seconds * 1000000LL;
         }
         if (!online) esp_wifi_connect();
-        vTaskDelay(pdMS_TO_TICKS(online && clock_valid ? 120000 : 7000));
+        vTaskDelay(pdMS_TO_TICKS(ready ? 1000 : 5000));
     }
 }
 
@@ -399,10 +181,8 @@ void app_main(void)
 
     esp_err_t nvs = nvs_flash_init();
     if (nvs != ESP_OK) {
-        show_charts();
-        bsp_display_lock(0);
-        for (int i = 0; i < 2; ++i) lv_label_set_text(panels[i].caption, "Cannot initialize Wi-Fi storage");
-        bsp_display_unlock();
+        ui_show_widgets(NULL, NULL);
+        ui_set_status("Cannot initialize Wi-Fi storage");
         return;
     }
     network = xEventGroupCreate();
@@ -448,16 +228,13 @@ void app_main(void)
         ESP_ERROR_CHECK(esp_wifi_start());
     }
     memset(setup_code, 0, sizeof(setup_code));
-    show_charts();
+    /* Bluetooth is released now, so Wi-Fi power saving can go: it adds latency to every voice packet. */
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    ui_show_widgets(voice_tap, reset_wifi);
 
     esp_sntp_config_t time_config = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
     time_config.start = false;
     ESP_ERROR_CHECK(esp_netif_sntp_init(&time_config));
-    if (xTaskCreate(market_task, "market", 12288, NULL, 5, NULL) != pdPASS) {
-        bsp_display_lock(0);
-        for (int i = 0; i < 2; ++i) {
-            lv_label_set_text(panels[i].caption, "Cannot start data task");
-        }
-        bsp_display_unlock();
-    }
+    if (xTaskCreate(data_task, "data", 12288, NULL, 5, NULL) != pdPASS) ui_set_status("Cannot start data task");
+    voice_start();
 }
